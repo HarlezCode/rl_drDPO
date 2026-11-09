@@ -9,6 +9,7 @@ python -u train.py \
     model=pythia14 \
     'datasets=[shp-local]' \
     loss=sft \
+    local_run_dir=output/shp_sft_pythia14 \
     exp_name=shp_sft_pythia14 \
     gradient_accumulation_steps=2 \
     batch_size=64 \
