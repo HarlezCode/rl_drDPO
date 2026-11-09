@@ -117,6 +117,57 @@ def get_shp(split: str, silent: bool = False, cache_dir: str = None) -> Dict[str
     return data
 
 
+def get_shp_local(
+    path: str,
+    silent: bool = False
+) -> Dict[str, Dict[str, Union[List[Tuple[int, int]], List[str], str]]]:
+    """Load a locally saved SHP dataset and convert it to the Dr.DPO format.
+
+    Assumes the dataset was already filtered and sampled.
+    """
+
+    print(f'Loading local SHP dataset from {path}...')
+    dataset = datasets.load_from_disk(path)
+    print(f'Loaded {len(dataset)} preference pairs')
+
+    data = defaultdict(lambda: defaultdict(list))
+
+    for row in tqdm.tqdm(dataset, desc='Processing SHP', disable=silent):
+        prompt = '\n\nHuman: ' + row['history'] + '\n\nAssistant:'
+
+        responses = [
+            ' ' + row['human_ref_A'],
+            ' ' + row['human_ref_B']
+        ]
+        scores = [row['score_A'], row['score_B']]
+
+        n_responses = len(data[prompt]['responses'])
+
+        # Already filtered during dataset preparation
+        data[prompt]['pairs'].append(
+            (n_responses, n_responses + 1)
+            if row['labels'] == 1
+            else (n_responses + 1, n_responses)
+        )
+
+        data[prompt]['responses'].extend(responses)
+        data[prompt]['scores'].extend(scores)
+
+    for prompt in data:
+        scores = data[prompt]['scores']
+        responses = data[prompt]['responses']
+
+        # Select the response with the highest score
+        best_idx = max(range(len(scores)), key=lambda i: scores[i])
+        data[prompt]['sft_target'] = responses[best_idx]
+
+        del data[prompt]['scores']
+
+    return data
+
+
+
+
 def get_hh(split: str, silent: bool = False, cache_dir: str = None) -> Dict[str, Dict[str, Union[List[Tuple[int, int]], List[str], str]]]:
     """Load the Anthropic Helpful-Harmless dataset from Huggingface and convert it to the necessary format.
     
@@ -195,6 +246,8 @@ def get_dataset(name: str, split: str, silent: bool = False, cache_dir: str = No
     """Load the given dataset by name. Supported by default are 'shp', 'hh', and 'se'."""
     if name == 'shp':
         data = get_shp(split, silent=silent, cache_dir=cache_dir)
+    elif name == 'shp-local':
+        data = get_shp_local("./output/shp_filtered_100k/")
     elif name == 'hh':
         data = get_hh(split, silent=silent, cache_dir=cache_dir)
     elif name == 'hh_pairwise_noise':
