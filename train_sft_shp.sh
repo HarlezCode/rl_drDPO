@@ -5,7 +5,8 @@ set -euo pipefail
 REPO_DIR="/home/renku/work/rl_drDPO"
 OUTPUT_DIR="$REPO_DIR/output"
 RUN_DIR="$OUTPUT_DIR/shp_sft_pythia14"
-LOG_FILE="$OUTPUT_DIR/logs/shp_sft_pythia14.out"
+DATE=$(date +"%Y%m%d_%H%M%S")
+LOG_FILE="$OUTPUT_DIR/logs/shp_sft_pythia14_${DATE}.out"
 
 mkdir -p "$OUTPUT_DIR/logs" "$RUN_DIR" "$OUTPUT_DIR/hydra"
 
@@ -25,12 +26,16 @@ export WANDB_DIR="$OUTPUT_DIR"
         local_run_dir="$RUN_DIR" \
         "hydra.run.dir=$OUTPUT_DIR/hydra" \
         hydra.job.chdir=false \
-        gradient_accumulation_steps=2 \
-        batch_size=64 \
-        eval_batch_size=32 \
-        trainer=BasicTrainer \
+        batch_size=4 \
+        gradient_accumulation_steps=4 \
+        eval_batch_size=1 \
+        do_first_eval=false \
+        trainer=FSDPTrainer \
         sample_during_eval=false \
-        model.fsdp_policy_mp=bfloat16
+        model.fsdp_policy_mp=bfloat16 \
+        activation_checkpointing=true \
+        wandb.enabled=true
+        
 
     echo "Training completed: $(date)"
 } > "$LOG_FILE" 2>&1

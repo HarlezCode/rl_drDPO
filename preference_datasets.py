@@ -247,7 +247,7 @@ def get_dataset(name: str, split: str, silent: bool = False, cache_dir: str = No
     if name == 'shp':
         data = get_shp(split, silent=silent, cache_dir=cache_dir)
     elif name == 'shp-local':
-        data = get_shp_local("./output/shp_filtered_100k/")
+        data = get_shp_local("/home/renku/work/rl_drDPO/output/shp_filtered_100k")
     elif name == 'hh':
         data = get_hh(split, silent=silent, cache_dir=cache_dir)
     elif name == 'hh_pairwise_noise':
