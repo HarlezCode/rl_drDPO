@@ -49,11 +49,12 @@ python -u "$REPO_DIR/train.py" \
     gradient_accumulation_steps=4 \
     eval_batch_size=1 \
     do_first_eval=false \
-    trainer=FSDPTrainer \
+    trainer=BasicTrainer \
     sample_during_eval=false \
     model.fsdp_policy_mp=bfloat16 \
     activation_checkpointing=true \
-    wandb.enabled=true
+    wandb.enabled=true \
+    eval_every=20000 \
 
 echo "========================================"
 echo "Training completed successfully: $(date)"
