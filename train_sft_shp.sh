@@ -33,20 +33,8 @@ echo "Python executable: $(which python)"
 echo "Log file: $LOG_FILE"
 echo "========================================"
 
-# Environment diagnostics
-python -m pip show setuptools accelerate peft tensor-parallel || true
 
 echo "Starting SFT training..."
-
-echo "Testing log persistence..."
-
-echo "test from job $(date)" > "$OUTPUT_DIR/storage_test.txt"
-
-ls -lah "$LOG_DIR"
-ls -lah "$OUTPUT_DIR/storage_test.txt"
-
-df -h "$OUTPUT_DIR"
-findmnt -T "$OUTPUT_DIR" || true
 
 
 python -u "$REPO_DIR/train.py" \
