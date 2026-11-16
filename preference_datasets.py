@@ -4,6 +4,7 @@ from torch.utils.data import DataLoader, Dataset
 from utils import get_local_dir, TemporarilySeededRandom
 from torch.nn.utils.rnn import pad_sequence
 from collections import defaultdict
+from pathlib import Path
 import tqdm
 import random
 from bs4 import BeautifulSoup, NavigableString
@@ -117,22 +118,39 @@ def get_shp(split: str, silent: bool = False, cache_dir: str = None) -> Dict[str
     return data
 
 
+def shp_score_filter(row):
+    a, b = row['score_A'], row['score_B']
+    return min(a, b) > 0 and max(a, b) >= 2 * min(a, b)
+
+
 def get_shp_local(
-    path: str,
-    silent: bool = False
+    split: str,
+    silent: bool = False,
+    cache_dir: Optional[str] = None,
+    noise_rate: float = 0.0,
 ) -> Dict[str, Dict[str, Union[List[Tuple[int, int]], List[str], str]]]:
-    """Load a locally saved SHP dataset and convert it to the Dr.DPO format.
+    """Use the saved training sample and the official SHP evaluation splits."""
+    repo_dir = Path(__file__).resolve().parent
+    if split == 'train':
+        path = repo_dir / 'output' / 'shp_filtered_100k'
+        dataset = datasets.load_from_disk(str(path))
+        if not 0 <= noise_rate <= 1:
+            raise ValueError('SHP noise_rate must be between 0 and 1')
+        flipped = set(random.sample(range(len(dataset)), round(noise_rate * len(dataset))))
+    elif split in {'validation', 'test'}:
+        path = repo_dir / 'datasets' / 'SHP'
+        dataset = datasets.load_dataset(str(path), split=split, cache_dir=cache_dir)
+        dataset = dataset.filter(shp_score_filter)
+        flipped = set()
+    else:
+        raise ValueError(f'Unknown SHP split: {split}')
 
-    Assumes the dataset was already filtered and sampled.
-    """
-
-    print(f'Loading local SHP dataset from {path}...')
-    dataset = datasets.load_from_disk(path)
-    print(f'Loaded {len(dataset)} preference pairs')
+    if not silent:
+        print(f'SHP {split}: loaded {len(dataset)} pairs from {path}, flipped {len(flipped)}')
 
     data = defaultdict(lambda: defaultdict(list))
 
-    for row in tqdm.tqdm(dataset, desc='Processing SHP', disable=silent):
+    for index, row in enumerate(tqdm.tqdm(dataset, desc='Processing SHP', disable=silent)):
         prompt = '\n\nHuman: ' + row['history'] + '\n\nAssistant:'
 
         responses = [
@@ -143,12 +161,12 @@ def get_shp_local(
 
         n_responses = len(data[prompt]['responses'])
 
-        # Already filtered during dataset preparation
-        data[prompt]['pairs'].append(
-            (n_responses, n_responses + 1)
-            if row['labels'] == 1
-            else (n_responses + 1, n_responses)
-        )
+        pair = (n_responses, n_responses + 1)
+        if row['labels'] == 0:
+            pair = pair[::-1]
+        if index in flipped:
+            pair = pair[::-1]
+        data[prompt]['pairs'].append(pair)
 
         data[prompt]['responses'].extend(responses)
         data[prompt]['scores'].extend(scores)
@@ -247,7 +265,7 @@ def get_dataset(name: str, split: str, silent: bool = False, cache_dir: str = No
     if name == 'shp':
         data = get_shp(split, silent=silent, cache_dir=cache_dir)
     elif name == 'shp-local':
-        data = get_shp_local("/home/renku/work/rl_drDPO/output/shp_filtered_100k")
+        data = get_shp_local(split, silent=silent, cache_dir=cache_dir, noise_rate=noise_rate)
     elif name == 'hh':
         data = get_hh(split, silent=silent, cache_dir=cache_dir)
     elif name == 'hh_pairwise_noise':
@@ -257,6 +275,8 @@ def get_dataset(name: str, split: str, silent: bool = False, cache_dir: str = No
     else:
         raise ValueError(f"Unknown dataset '{name}'")
 
+    if not data:
+        raise ValueError(f'No usable pairs in {name} {split} split')
     assert set(list(data.values())[0].keys()) == {'responses', 'pairs', 'sft_target'}, \
         f"Unexpected keys in dataset: {list(list(data.values())[0].keys())}"
 

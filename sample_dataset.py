@@ -1,4 +1,5 @@
 import datasets
+from preference_datasets import shp_score_filter
 
 SEED = 5
 N_SAMPLES = 100000
@@ -12,12 +13,7 @@ dataset = datasets.load_dataset(
 
 print(f"Original dataset size: {len(dataset)}")
 
-def score_filter(row):
-    a = row["score_A"]
-    b = row["score_B"]
-    return min(a, b) > 0 and max(a, b) >= 2 * min(a, b)
-
-filtered = dataset.filter(score_filter)
+filtered = dataset.filter(shp_score_filter)
 
 print(f"After filtering: {len(filtered)}")
 

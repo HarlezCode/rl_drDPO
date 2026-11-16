@@ -44,6 +44,9 @@ n_eval_model_samples: 16
 # whether to eval at the very beginning of training
 do_first_eval: true
 
+# whether to evaluate and record metrics for the final weights
+do_final_eval: false
+
 # an OmegaConf resolver that returns the local run directory, calling a function in utils.py
 local_run_dir: ${get_local_run_dir:${exp_name},${local_dirs}}
 
@@ -85,7 +88,7 @@ warmup_steps: 150
 # whether or not to use activation/gradient checkpointing
 activation_checkpointing: false
 
-# evaluate and save model every eval_every steps
+# evaluate and save every eval_every training examples; null disables periodic evaluation
 eval_every: 20_000
 
 # prevent wandb from logging more than once per minimum_log_interval_secs

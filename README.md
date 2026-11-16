@@ -64,3 +64,26 @@ else:
 
 ## Acknowledgement
 The project is built upon [DPO](https://github.com/eric-mitchell/direct-preference-optimization)
+## SHP baseline on Renku
+
+Run from a GPU session or job with the SHP dataset mounted at `datasets/SHP`
+and the shared storage mounted at `output`. The script uses the existing
+`output/shp_filtered_100k` training sample and
+`output/shp_sft_pythia14/LATEST/policy.pt` SFT checkpoint.
+
+```sh
+bash train_dpo_shp.sh 0.0 smoke
+bash train_dpo_shp.sh 0.0 full
+bash train_dpo_shp.sh 0.3 full
+```
+
+The smoke run trains on 16 pairs and evaluates on 8. Full runs train for one
+epoch and evaluate the final model on the filtered official SHP test split, with
+its original labels. Check `rewards_eval/accuracies` in `train.log` under the
+run directory printed at startup. For 30% noise, the training loader flips
+exactly 30,000 of the 100,000 pairs with the default seed. Use the same seed and
+saved training sample for DPO and Dr. DPO.
+
+The default microbatch contains two pairs. If you reuse this launcher for
+Dr. DPO with `loss.mode_loss=DrDPO loss.mode_weight=1.0`, keep at least two
+pairs per microbatch so the loss can reweight pairs relative to one another.

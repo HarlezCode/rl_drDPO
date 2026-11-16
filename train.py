@@ -42,7 +42,9 @@ def worker_main(rank: int, world_size: int, config: DictConfig, policy: nn.Modul
     trainer = TrainerClass(policy, config, config.seed, config.local_run_dir, reference_model=reference_model, rank=rank, world_size=world_size)
 
     trainer.train()
-    trainer.save()
+    final_metrics = trainer.evaluate() if config.do_final_eval else None
+    if not config.debug:
+        trainer.save(metrics=final_metrics)
 
 
 @hydra.main(version_base=None, config_path="config", config_name="config")
@@ -56,7 +58,7 @@ def main(config: DictConfig):
     if missing_keys:
         raise ValueError(f"Got missing keys in config:\n{missing_keys}")
 
-    if config.eval_every % config.batch_size != 0:
+    if config.eval_every is not None and config.eval_every % config.batch_size != 0:
         print('WARNING: eval_every must be divisible by batch_size')
         print('Setting eval_every to', config.eval_every - config.eval_every % config.batch_size)
         config.eval_every = config.eval_every - config.eval_every % config.batch_size
@@ -83,6 +85,9 @@ def main(config: DictConfig):
     policy = transformers.AutoModelForCausalLM.from_pretrained(
         config.model.name_or_path, cache_dir=get_local_dir(config.local_dirs), low_cpu_mem_usage=True, torch_dtype=policy_dtype, **model_kwargs)
     disable_dropout(policy)
+    if config.trainer == 'BasicTrainer' and config.activation_checkpointing:
+        policy.gradient_checkpointing_enable()
+        policy.config.use_cache = False
 
     if config.loss.name in {'dpo', 'ipo'}:
         print('building reference model')
