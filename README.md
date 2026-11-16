@@ -72,9 +72,23 @@ and the shared storage mounted at `output`. The script uses the existing
 `output/shp_sft_pythia14/LATEST/policy.pt` SFT checkpoint.
 
 ```sh
-bash train_dpo_shp.sh 0.0 smoke
+bash train_dpo_shp.sh 0.0 smoke optimizer=RMSprop loss.mode_loss=mean
+bash train_dpo_shp.sh 0.3 smoke optimizer=RMSprop loss.mode_loss=DrDPO loss.mode_weight=1.0
+```
+
+The launcher precomputes the frozen reference's chosen and rejected log probabilities
+for train and test, keeps the scores in CPU memory for the run, and releases the
+reference model before RMSprop starts. In each smoke log, check that CUDA
+allocation drops on the `Reference log-probs ready` line and that
+`eval after 16` shows the final metrics.
+
+After the smoke runs pass, run the four conditions with the same settings.
+
+```sh
 bash train_dpo_shp.sh 0.0 full
 bash train_dpo_shp.sh 0.3 full
+bash train_dpo_shp.sh 0.0 full loss.mode_loss=DrDPO loss.mode_weight=1.0
+bash train_dpo_shp.sh 0.3 full loss.mode_loss=DrDPO loss.mode_weight=1.0
 ```
 
 The smoke run trains on 16 pairs and evaluates on 8. Full runs train for one

@@ -37,6 +37,7 @@ python -u train.py \
     model=pythia14 "model.archive=$checkpoint" \
     'datasets=[shp-local]' loss=dpo loss.beta=0.1 "noise_rate=$noise_rate" \
     trainer=BasicTrainer activation_checkpointing=true \
+    precompute_reference_logps=true \
     batch_size=4 gradient_accumulation_steps=2 eval_batch_size=1 \
     do_first_eval=false eval_every=null do_final_eval=true \
     sample_during_eval=false wandb.enabled=false \

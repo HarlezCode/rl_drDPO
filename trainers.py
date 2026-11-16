@@ -39,6 +39,8 @@ from collections import defaultdict
 import time
 import json
 import functools
+import gc
+import hashlib
 from typing import Optional, Dict, List, Union, Tuple
 
 
@@ -142,6 +144,17 @@ def concatenated_inputs(batch: Dict[str, Union[List, torch.LongTensor]]) -> Dict
     return concatenated_batch
 
 
+def _reference_batch_digest(batch):
+    """Identify the padded model inputs when replaying the training iterator."""
+    digest = hashlib.sha256()
+    for side in ('chosen', 'rejected'):
+        for field in ('input_ids', 'attention_mask', 'labels'):
+            tensor = batch[f'{side}_{field}']
+            digest.update(str(tuple(tensor.shape)).encode())
+            digest.update(tensor.numpy())
+    return digest.digest()
+
+
 class BasicTrainer(object):
     def __init__(self, policy: nn.Module, config: DictConfig, seed: int, run_dir: str, reference_model: Optional[nn.Module] = None, rank: int = 0, world_size: int = 1):
         """A trainer for a language model, supporting either SFT or DPO training.
@@ -173,7 +186,12 @@ class BasicTrainer(object):
         self.policy = policy
         self.reference_model = reference_model
 
-        self.train_iterator = get_batch_iterator(**data_iterator_kwargs, split='train', n_epochs=config.n_epochs, n_examples=config.n_examples, batch_size=config.batch_size, silent=rank != 0, cache_dir=get_local_dir(config.local_dirs), noise_rate=config.noise_rate, seed=self.seed)
+        self.get_train_iterator = functools.partial(
+            get_batch_iterator, **data_iterator_kwargs, split='train', n_epochs=config.n_epochs,
+            n_examples=config.n_examples, batch_size=config.batch_size, silent=rank != 0,
+            cache_dir=get_local_dir(config.local_dirs), noise_rate=config.noise_rate, seed=self.seed,
+        )
+        self.train_reference_logps = None
         rank0_print(f'Loaded train data iterator')
         self.eval_iterator = get_batch_iterator(**data_iterator_kwargs, split='test', n_epochs=1, n_examples=config.n_eval_examples, batch_size=config.eval_batch_size, silent=rank != 0, cache_dir=get_local_dir(config.local_dirs))
         self.eval_batches = list(self.eval_iterator)
@@ -219,6 +237,40 @@ class BasicTrainer(object):
         rejected_logps = all_logps[batch['chosen_input_ids'].shape[0]:]
         return chosen_logps, rejected_logps
 
+    @torch.no_grad()
+    def precompute_reference_logps(self):
+        """Cache two CPU float32 scores per pair, using the original forward shapes."""
+        self.reference_model.eval()
+        self.train_reference_logps = []
+        steps = self.config.gradient_accumulation_steps
+
+        # Replay the seeded iterator in train() to avoid retaining tokenized training batches.
+        for batch in tqdm.tqdm(self.get_train_iterator(), desc='Precomputing train reference log-probs'):
+            chosen_scores, rejected_scores = [], []
+            for idx in range(steps):
+                microbatch = slice_and_move_batch_for_device(batch, idx, steps, self.rank)
+                chosen, rejected = self.concatenated_forward(self.reference_model, microbatch)
+                chosen_scores.append(chosen.cpu())
+                rejected_scores.append(rejected.cpu())
+            self.train_reference_logps.append((
+                _reference_batch_digest(batch), torch.cat(chosen_scores), torch.cat(rejected_scores),
+            ))
+
+        for batch in tqdm.tqdm(self.eval_batches, desc='Precomputing test reference log-probs'):
+            local_batch = slice_and_move_batch_for_device(batch, self.rank, self.world_size, self.rank)
+            chosen, rejected = self.concatenated_forward(self.reference_model, local_batch)
+            batch['reference_chosen_logps'] = chosen.cpu()
+            batch['reference_rejected_logps'] = rejected.cpu()
+
+        before = torch.cuda.memory_allocated(self.rank)
+        self.reference_model = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        after = torch.cuda.memory_allocated(self.rank)
+        rank0_print(f'Reference log-probs ready: {len(self.train_reference_logps)} train batches, '
+                    f'{len(self.eval_batches)} test batches. CUDA allocated: '
+                    f'{before / 2**30:.2f} -> {after / 2**30:.2f} GiB')
+
 
     def get_batch_metrics(self, batch: Dict[str, Union[List, torch.LongTensor]], loss_config: DictConfig, train=True):
         """Compute the SFT or DPO loss and other metrics for the given batch of inputs."""
@@ -228,8 +280,12 @@ class BasicTrainer(object):
 
         if loss_config.name in {'dpo', 'ipo'}:
             policy_chosen_logps, policy_rejected_logps = self.concatenated_forward(self.policy, batch)
-            with torch.no_grad():
-                reference_chosen_logps, reference_rejected_logps = self.concatenated_forward(self.reference_model, batch)
+            if 'reference_chosen_logps' in batch:
+                reference_chosen_logps = batch['reference_chosen_logps']
+                reference_rejected_logps = batch['reference_rejected_logps']
+            else:
+                with torch.no_grad():
+                    reference_chosen_logps, reference_rejected_logps = self.concatenated_forward(self.reference_model, batch)
 
             if loss_config.name == 'dpo':
                 loss_kwargs = {'beta': loss_config.beta, 'reference_free': loss_config.reference_free, 'label_smoothing': loss_config.label_smoothing, 'ipo': False}
@@ -337,14 +393,22 @@ class BasicTrainer(object):
         np.random.seed(self.seed)
         random.seed(self.seed)
 
-        if self.config.loss.name in {'dpo', 'ipo'}:
+        if self.reference_model is not None:
             self.reference_model.eval()
 
         self.example_counter = 0
         self.batch_counter = 0
         last_log = None
 
-        for batch in self.train_iterator:
+        for batch in self.get_train_iterator():
+            if self.train_reference_logps is not None:
+                if self.batch_counter >= len(self.train_reference_logps):
+                    raise RuntimeError('Training iterator produced more batches than the reference cache')
+                digest, chosen, rejected = self.train_reference_logps[self.batch_counter]
+                if digest != _reference_batch_digest(batch):
+                    raise RuntimeError(f'Training batch {self.batch_counter} changed after reference precomputation')
+                batch['reference_chosen_logps'] = chosen
+                batch['reference_rejected_logps'] = rejected
             #### BEGIN EVALUATION ####
             first_eval = self.example_counter == 0 and self.config.do_first_eval
             periodic_eval = (
@@ -404,6 +468,9 @@ class BasicTrainer(object):
             else:
                 rank0_print(f'skipping logging after {self.example_counter} examples to avoid logging too frequently')
             #### END TRAINING ####
+
+        if self.train_reference_logps is not None and self.batch_counter != len(self.train_reference_logps):
+            raise RuntimeError('Training iterator produced fewer batches than the reference cache')
 
 
     def clip_gradient(self):
@@ -554,4 +621,3 @@ class TensorParallelTrainer(BasicTrainer):
     
         self.write_state_dict(self.example_counter, policy_state_dict, metrics, 'policy.pt', output_dir)
         del policy_state_dict
-        

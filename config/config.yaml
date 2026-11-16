@@ -88,6 +88,9 @@ warmup_steps: 150
 # whether or not to use activation/gradient checkpointing
 activation_checkpointing: false
 
+# precompute reference scores before training (BasicTrainer, no eval sampling)
+precompute_reference_logps: false
+
 # evaluate and save every eval_every training examples; null disables periodic evaluation
 eval_every: 20_000
 
