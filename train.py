@@ -13,9 +13,19 @@ import json
 import socket
 from typing import Optional, Set, Tuple
 import resource
+import signal
+import threading
 
 
 OmegaConf.register_new_resolver("get_local_run_dir", lambda exp_name, local_dirs: get_local_run_dir(exp_name, local_dirs))
+
+
+class TrainingInterrupted(Exception):
+    """Raised when the process receives SIGTERM, e.g. when a session is stopped."""
+
+
+def _raise_on_sigterm(signum, frame):
+    raise TrainingInterrupted(f'received signal {signum}')
 
 
 def worker_main(rank: int, world_size: int, config: DictConfig, policy: Optional[nn.Module] = None, reference_model: Optional[nn.Module] = None):
@@ -48,10 +58,19 @@ def worker_main(rank: int, world_size: int, config: DictConfig, policy: Optional
     if config.precompute_reference_logps:
         trainer.precompute_reference_logps()
 
-    trainer.train()
-    final_metrics = trainer.evaluate() if config.do_final_eval else None
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _raise_on_sigterm)
+
+    try:
+        trainer.train()
+        final_metrics = trainer.evaluate() if config.do_final_eval else None
+    except BaseException as e:
+        # Covers crashes, Ctrl+C and SIGTERM during training or the final evaluation.
+        trainer.emergency_save(e)
+        raise
+
     if not config.debug:
-        trainer.save(metrics=final_metrics)
+        trainer.checkpoint(os.path.join(config.local_run_dir, 'LATEST'), reason='final', metrics=final_metrics)
 
 
 def build_models(config: DictConfig) -> Tuple[nn.Module, Optional[nn.Module]]:
@@ -108,6 +127,14 @@ def main(config: DictConfig):
         print('WARNING: eval_every must be divisible by batch_size')
         print('Setting eval_every to', config.eval_every - config.eval_every % config.batch_size)
         config.eval_every = config.eval_every - config.eval_every % config.batch_size
+
+    if config.save_every is not None:
+        if config.save_every < config.batch_size:
+            raise ValueError(f'save_every ({config.save_every}) must be at least batch_size ({config.batch_size})')
+        if config.save_every % config.batch_size != 0:
+            print('WARNING: save_every must be divisible by batch_size')
+            print('Setting save_every to', config.save_every - config.save_every % config.batch_size)
+            config.save_every = config.save_every - config.save_every % config.batch_size
 
     if 'FSDP' in config.trainer and config.fsdp_port is None:
         free_port = get_open_port()

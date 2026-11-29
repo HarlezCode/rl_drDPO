@@ -94,6 +94,17 @@ precompute_reference_logps: false
 # evaluate and save every eval_every training examples; null disables periodic evaluation
 eval_every: 20_000
 
+# save a checkpoint every save_every training examples to <run_dir>/checkpoint-periodic (overwritten each time);
+#   independent of evaluation; null disables periodic saving
+save_every: null
+
+# include optimizer and scheduler state in periodic and error checkpoints (~doubles their size);
+#   the final LATEST checkpoint always includes them
+save_optimizer_state: false
+
+# attempts per checkpoint file before giving up; each attempt is written to a temp file, read back and verified
+save_retries: 3
+
 # prevent wandb from logging more than once per minimum_log_interval_secs
 minimum_log_interval_secs: 1.0
 

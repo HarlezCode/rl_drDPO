@@ -98,6 +98,18 @@ run directory printed at startup. For 30% noise, the training loader flips
 exactly 30,000 of the 100,000 pairs with the default seed. Use the same seed and
 saved training sample for DPO and Dr. DPO.
 
+Checkpoints are written to a temporary file, read back and verified, then
+renamed into place; a failed write is retried and then reported as
+`CHECKPOINT FAILED` instead of leaving a truncated file. The launcher saves the
+policy every 20,000 examples to `<run_dir>/checkpoint-periodic` (overwritten
+each time; change with `save_every=...`, disable with `save_every=null`). If
+training or the final evaluation fails, or the process receives SIGTERM or
+Ctrl+C, it tries to save the current policy to `<run_dir>/checkpoint-error`.
+Each complete checkpoint directory has a `checkpoint_info.json`, written last,
+with the step, reason and file sizes. Add `save_optimizer_state=true` to include
+optimizer and scheduler state in these intermediate checkpoints. Training
+cannot resume from them yet.
+
 The default microbatch contains two pairs. If you reuse this launcher for
 Dr. DPO with `loss.mode_loss=DrDPO loss.mode_weight=1.0`, keep at least two
 pairs per microbatch so the loss can reweight pairs relative to one another.

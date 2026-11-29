@@ -41,7 +41,65 @@ import json
 import functools
 import gc
 import hashlib
+import zipfile
 from typing import Optional, Dict, List, Union, Tuple
+
+
+def _fsync_dir(dir_name: str):
+    """Flush a directory entry so a rename survives a crash (not supported on every filesystem)."""
+    try:
+        fd = os.open(dir_name, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _atomic_torch_save(obj, path: str) -> int:
+    """Save to a temporary file, verify it, then rename it over path. Returns the size in bytes.
+
+       Write errors that some storage mounts only report on flush or close surface here
+       instead of leaving a truncated checkpoint behind.
+    """
+    tmp_path = f'{path}.tmp'
+    try:
+        with open(tmp_path, 'wb') as f:
+            torch.save(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+        size = os.path.getsize(tmp_path)
+        if size == 0:
+            raise IOError(f'{tmp_path} is empty after writing')
+        # torch.save writes a zip archive; testzip reads every entry back and checks its CRC.
+        with zipfile.ZipFile(tmp_path) as archive:
+            bad_entry = archive.testzip()
+        if bad_entry is not None:
+            raise IOError(f'{tmp_path} has a corrupt entry: {bad_entry}')
+        os.replace(tmp_path, path)
+        _fsync_dir(os.path.dirname(path) or '.')
+        if os.path.getsize(path) != size:
+            raise IOError(f'{path} changed size after rename')
+        return size
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _atomic_write_text(text: str, path: str):
+    tmp_path = f'{path}.tmp'
+    with open(tmp_path, 'w') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+    _fsync_dir(os.path.dirname(path) or '.')
 
 
 def preference_loss(policy_chosen_logps: torch.FloatTensor,
@@ -469,6 +527,21 @@ class BasicTrainer(object):
                 rank0_print(f'skipping logging after {self.example_counter} examples to avoid logging too frequently')
             #### END TRAINING ####
 
+            #### BEGIN PERIODIC CHECKPOINT ####
+            save_every = self.config.get('save_every')
+            is_last_batch = self.train_reference_logps is not None and self.batch_counter == len(self.train_reference_logps)
+            if save_every and self.example_counter % save_every == 0 and not is_last_batch:
+                if self.config.debug:
+                    rank0_print('skipping periodic save in debug mode')
+                else:
+                    try:
+                        self.checkpoint(os.path.join(self.run_dir, 'checkpoint-periodic'), reason='periodic',
+                                        include_optimizer=self.config.get('save_optimizer_state', False))
+                    except Exception as e:
+                        # Keep training; the next periodic save tries again and the final save still raises.
+                        rank0_print(f'PERIODIC CHECKPOINT FAILED after {self.example_counter} examples, continuing training: {e!r}')
+            #### END PERIODIC CHECKPOINT ####
+
         if self.train_reference_logps is not None and self.batch_counter != len(self.train_reference_logps):
             raise RuntimeError('Training iterator produced fewer batches than the reference cache')
 
@@ -478,25 +551,85 @@ class BasicTrainer(object):
         return torch.nn.utils.clip_grad_norm_(self.policy.parameters(), self.config.max_grad_norm).item()
 
     def write_state_dict(self, step: int, state: Dict[str, torch.Tensor], metrics: Dict, filename: str, dir_name: Optional[str] = None):
-        """Write a checkpoint to disk."""
+        """Write a checkpoint atomically, verify it on disk, and retry before raising."""
         if dir_name is None:
             dir_name = os.path.join(self.run_dir, f'LATEST')
 
         os.makedirs(dir_name, exist_ok=True)
         output_path = os.path.join(dir_name, filename)
-        rank0_print(f'writing checkpoint to {output_path}...')
-        torch.save({
+        payload = {
             'step_idx': step,
             'state': state,
             'metrics': metrics if metrics is not None else {},
-        }, output_path)
-    
-    def save(self, output_dir: Optional[str] = None, metrics: Optional[Dict] = None):
+        }
+        retries = max(1, int(self.config.get('save_retries', 3)))
+        for attempt in range(1, retries + 1):
+            rank0_print(f'writing checkpoint to {output_path} (attempt {attempt}/{retries})...')
+            start = time.time()
+            try:
+                size = _atomic_torch_save(payload, output_path)
+            except Exception as e:
+                rank0_print(f'CHECKPOINT FAILED: {output_path} on attempt {attempt}/{retries}: {e!r}')
+                if attempt == retries:
+                    raise RuntimeError(f'could not write checkpoint {output_path} after {retries} attempts') from e
+                time.sleep(10 * attempt)
+            else:
+                rank0_print(f'CHECKPOINT OK: {output_path} ({size / 2**30:.2f} GiB, verified, {time.time() - start:.0f}s)')
+                return
+
+    def checkpoint(self, output_dir: str, reason: str, metrics: Optional[Dict] = None, include_optimizer: bool = True):
+        """Save into output_dir and write checkpoint_info.json last, so a missing info file marks an incomplete save."""
+        info_path = os.path.join(output_dir, 'checkpoint_info.json')
+        if self.rank == 0:
+            os.makedirs(output_dir, exist_ok=True)
+            if os.path.exists(info_path):
+                os.remove(info_path)
+
+        self.save(output_dir, metrics, include_optimizer=include_optimizer)
+
+        if self.rank == 0:
+            files = sorted(name for name in os.listdir(output_dir) if name.endswith('.pt'))
+            info = {
+                'reason': reason,
+                'examples': self.example_counter,
+                'updates': self.batch_counter,
+                'saved_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'includes_optimizer': include_optimizer,
+                'metrics': metrics if metrics is not None else {},
+                'files': {name: os.path.getsize(os.path.join(output_dir, name)) for name in files},
+            }
+            _atomic_write_text(json.dumps(info, indent=2, default=str), info_path)
+            rank0_print(f'checkpoint complete ({reason}) after {self.example_counter} examples: {output_dir}')
+
+    def emergency_save(self, error: BaseException):
+        """Try to save the current policy after an error or a stop signal, without hiding the original error."""
+        if self.config.debug:
+            rank0_print('skipping emergency save in debug mode')
+            return
+        if 'FSDP' in self.config.trainer:
+            rank0_print('emergency save is not supported for FSDPTrainer (other ranks may be dead)')
+            return
+        if getattr(self, 'batch_counter', 0) == 0 or not hasattr(self, 'optimizer'):
+            rank0_print('no training step completed; nothing to save')
+            return
+
+        rank0_print(f'ERROR after {self.example_counter} examples ({error!r}); attempting emergency save...')
+        try:
+            torch.cuda.empty_cache()
+            self.checkpoint(os.path.join(self.run_dir, 'checkpoint-error'), reason=f'error: {error!r}',
+                            include_optimizer=self.config.get('save_optimizer_state', False))
+        except BaseException as save_error:
+            rank0_print(f'EMERGENCY CHECKPOINT FAILED: {save_error!r}')
+
+    def save(self, output_dir: Optional[str] = None, metrics: Optional[Dict] = None, include_optimizer: bool = True):
         """Save policy, optimizer, and scheduler state to disk."""
 
         policy_state_dict = self.policy.state_dict()
         self.write_state_dict(self.example_counter, policy_state_dict, metrics, 'policy.pt', output_dir)
         del policy_state_dict
+
+        if not include_optimizer:
+            return
 
         optimizer_state_dict = self.optimizer.state_dict()
         self.write_state_dict(self.example_counter, optimizer_state_dict, metrics, 'optimizer.pt', output_dir)
@@ -573,7 +706,7 @@ class FSDPTrainer(BasicTrainer):
         """Clip the gradient norm of the parameters of an FSDP policy, gathering the gradients across all GPUs."""
         return self.policy.clip_grad_norm_(self.config.max_grad_norm).item()
     
-    def save(self, output_dir=None, metrics=None):
+    def save(self, output_dir=None, metrics=None, include_optimizer=True):
         """Save policy, optimizer, and scheduler state to disk, gathering from all processes and saving only on the rank 0 process."""
         save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
         with FSDP.state_dict_type(self.policy, StateDictType.FULL_STATE_DICT, state_dict_config=save_policy):
@@ -583,6 +716,9 @@ class FSDPTrainer(BasicTrainer):
             self.write_state_dict(self.example_counter, policy_state_dict, metrics, 'policy.pt', output_dir)
         del policy_state_dict
         dist.barrier()
+
+        if not include_optimizer:
+            return
 
         save_policy = FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=True)
         with FSDP.state_dict_type(self.policy, StateDictType.FULL_STATE_DICT, optim_state_dict_config=save_policy):
@@ -614,7 +750,7 @@ class TensorParallelTrainer(BasicTrainer):
             rank0_print('Sharding reference model...')
             self.reference_model = tp.tensor_parallel(reference_model, sharded=False)
 
-    def save(self, output_dir=None, metrics=None):
+    def save(self, output_dir=None, metrics=None, include_optimizer=True):
         """Save (unsharded) policy state to disk."""
         with tp.save_tensor_parallel(self.policy):
             policy_state_dict = self.policy.state_dict()

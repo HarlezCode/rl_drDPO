@@ -40,7 +40,7 @@ python -u train.py \
     precompute_reference_logps=true \
     batch_size=4 gradient_accumulation_steps=2 eval_batch_size=1 \
     do_first_eval=false eval_every=null do_final_eval=true \
-    sample_during_eval=false wandb.enabled=false \
+    sample_during_eval=false wandb.enabled=false save_every=20000 \
     "${limits[@]}" "$@" \
     "exp_name=$exp_name" "local_run_dir=$run_dir" \
     "hydra.run.dir=$run_dir/hydra" hydra.job.chdir=false \
