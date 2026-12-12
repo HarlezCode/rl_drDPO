@@ -30,11 +30,23 @@ if [[ -f "$sft_dir/config.yaml" ]] && ! grep -q "pythia-2.8b" "$sft_dir/config.y
     echo "Warning: $sft_dir/config.yaml does not mention pythia-2.8b" >&2
 fi
 
+# cd "$(dirname "$0")"
+# exp_name="hh_${loss}_pythia28_${noise_rate}"
+# mkdir -p output
+# run_dir=$(mktemp -d "$PWD/output/${exp_name}_$(date -u +%Y%m%d_%H%M%S)_XXXXXX")
+# echo "Run directory: $run_dir"
+
 cd "$(dirname "$0")"
 exp_name="hh_${loss}_pythia28_${noise_rate}"
-mkdir -p output
-run_dir=$(mktemp -d "$PWD/output/${exp_name}_$(date -u +%Y%m%d_%H%M%S)_XXXXXX")
+
+output_dir="$(cd .. && pwd)/gdrive-output"
+mkdir -p "$output_dir"
+
+run_dir=$(mktemp -d \
+    "$output_dir/${exp_name}_$(date -u +%Y%m%d_%H%M%S)_XXXXXX")
 echo "Run directory: $run_dir"
+
+
 
 python -u train.py \
     model=pythia28 "model.archive=$checkpoint" \
@@ -42,6 +54,7 @@ python -u train.py \
     loss=dpo loss.beta=0.1 "${loss_args[@]}" \
     batch_size=8 gradient_accumulation_steps=4 eval_batch_size=8 \
     trainer=BasicTrainer activation_checkpointing=true precompute_reference_logps=true \
+    n_examples=40000 \
     n_eval_examples=null eval_every=null do_first_eval=false do_final_eval=true \
     sample_during_eval=false wandb.enabled=false save_every=20000 \
     "$@" \
