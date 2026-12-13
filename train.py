@@ -55,6 +55,25 @@ def worker_main(rank: int, world_size: int, config: DictConfig, policy: Optional
     trainer = TrainerClass(policy, config, config.seed, config.local_run_dir, reference_model=reference_model, rank=rank, world_size=world_size)
     del reference_model
 
+    # Evaluation-only: no training iterator, optimizer, or checkpoint write.
+    if config.get('eval_policy_archive') is not None:
+        trainer.example_counter = int(trainer.policy._eval_checkpoint_step)
+        trainer.policy.config.use_cache = False
+        if trainer.reference_model is not None:
+            trainer.reference_model.config.use_cache = False
+            trainer.reference_model.eval()
+
+        if not trainer.eval_batches:
+            raise RuntimeError('No complete evaluation batches; reduce eval_batch_size')
+        n_pairs = sum(batch['chosen_input_ids'].shape[0] for batch in trainer.eval_batches)
+        print(f'Evaluating {n_pairs} preference pairs at checkpoint {trainer.example_counter}')
+        metrics = trainer.evaluate()
+        output_path = os.path.join(config.local_run_dir, 'eval_results.json')
+        with open(output_path, 'w') as f:
+            json.dump(metrics, f, indent=2)
+        print(f'Evaluation results saved to {output_path}')
+        return
+
     if config.precompute_reference_logps:
         trainer.precompute_reference_logps()
 
@@ -101,6 +120,15 @@ def build_models(config: DictConfig) -> Tuple[nn.Module, Optional[nn.Module]]:
         if reference_model is not None:
             reference_model.load_state_dict(state_dict['state'])
         print('loaded pre-trained weights')
+        del state_dict
+
+    # Keep the original SFT reference; replace only the policy.
+    if config.get('eval_policy_archive') is not None:
+        checkpoint = torch.load(config.eval_policy_archive, map_location='cpu')
+        policy.load_state_dict(checkpoint['state'])
+        policy._eval_checkpoint_step = int(checkpoint['step_idx'])
+        print(f'Evaluating policy from {config.eval_policy_archive} at step {policy._eval_checkpoint_step}')
+        del checkpoint
 
     return policy, reference_model
 
@@ -115,6 +143,16 @@ def main(config: DictConfig):
     missing_keys: Set[str] = OmegaConf.missing_keys(config)
     if missing_keys:
         raise ValueError(f"Got missing keys in config:\n{missing_keys}")
+
+    if config.get('eval_policy_archive') is not None:
+        if config.trainer != 'BasicTrainer' or config.loss.name not in {'dpo', 'ipo'}:
+            raise ValueError('Standalone preference evaluation requires BasicTrainer and DPO/IPO')
+        if config.model.archive is None:
+            raise ValueError('model.archive must point to the original SFT reference checkpoint')
+        if config.precompute_reference_logps or config.sample_during_eval:
+            raise ValueError('Standalone evaluation requires precompute_reference_logps=false and sample_during_eval=false')
+        if os.path.realpath(config.model.archive) == os.path.realpath(config.eval_policy_archive):
+            print('WARNING: policy and reference checkpoints are identical; reward margins will normally be zero')
 
     if config.precompute_reference_logps and (
         config.trainer != 'BasicTrainer'
