@@ -49,7 +49,7 @@ echo "Run directory: $run_dir"
 
 
 python -u train.py \
-    model=pythia28 "model.archive=$checkpoint" \
+    model=pythia28 "model.archive=$checkpoint" seed=2 \
     'datasets=[hh_pairwise_noise]' "noise_rate=$noise_rate" \
     loss=dpo loss.beta=0.1 "${loss_args[@]}" \
     batch_size=8 gradient_accumulation_steps=4 eval_batch_size=8 \
